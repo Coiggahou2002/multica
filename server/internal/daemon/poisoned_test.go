@@ -169,6 +169,24 @@ func TestClassifyPoisonedError(t *testing.T) {
 			wantReason: FailureReasonAPIInvalidRequest,
 		},
 		{
+			// Kimi poisoned history (current format): the sniffer's
+			// messageLocked forwards the "provider.api_error: 400" status
+			// prefix, so both markers appear in the stored error.
+			name:       "kimi assistant-empty poisoned history (status-prefix format)",
+			errMsg:     "kimi provider error: provider.api_error: 400 messages[43].content: content must not be empty",
+			wantOK:     true,
+			wantReason: FailureReasonAPIInvalidRequest,
+		},
+		{
+			// Kimi poisoned history (backward compat): before the status
+			// prefix was forwarded, the numeric code was stripped and only
+			// the role/name detail survived.
+			name:       "kimi assistant-empty poisoned history (stripped format)",
+			errMsg:     "kimi provider error: the message at position 43 with role 'assistant' must not be empty",
+			wantOK:     true,
+			wantReason: FailureReasonAPIInvalidRequest,
+		},
+		{
 			// A plain -32603 "Internal error" (the transient close
 			// handshake) shares the code but names neither image marker,
 			// so it must NOT be classified as poisoning.
@@ -181,6 +199,21 @@ func TestClassifyPoisonedError(t *testing.T) {
 			// marker) is too weak to classify as a poisoned history.
 			name:   "dimension phrase without image-content marker",
 			errMsg: `some tool reported: image dimensions exceed max allowed size: 8000 pixels`,
+			wantOK: false,
+		},
+		{
+			// Variant with a different position number — ensure the classifier
+			// doesn't hard-code the position.
+			name:       "kimi assistant-empty poisoned history (different position)",
+			errMsg:     "kimi provider error: the message at position 7 with role 'assistant' must not be empty",
+			wantOK:     true,
+			wantReason: FailureReasonAPIInvalidRequest,
+		},
+		{
+			// A generic "must not be empty" without "role 'assistant'" must NOT
+			// be classified — too likely to appear in benign tool errors.
+			name:   "must-not-be-empty without role assistant is not poisoning",
+			errMsg: "validation error: field must not be empty",
 			wantOK: false,
 		},
 	}
