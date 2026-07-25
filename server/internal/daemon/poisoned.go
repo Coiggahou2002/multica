@@ -93,7 +93,7 @@ func classifyPoisonedOutput(output string) (string, bool) {
 // next task on the issue starts a fresh session instead of permanently
 // inheriting the bad state.
 //
-// Two recognised shapes:
+// Three recognised shapes:
 //
 //  1. Anthropic/Claude style — Claude Code surfaces upstream API failures
 //     verbatim with the numeric status code and error type, e.g.
@@ -103,15 +103,22 @@ func classifyPoisonedOutput(output string) (string, bool) {
 //     Matching on both "400" and "invalid_request_error" keeps it narrow:
 //     429 rate-limits, 5xx overloads, and tool-shaped errors are transient.
 //
-//  2. Kimi style — the Kimi ACP adapter strips the numeric status code before
-//     the error surfaces (acpProviderErrorSniffer.messageLocked), leaving:
+//  2. Kimi style (current) — acpProviderErrorSniffer.messageLocked now
+//     forwards the provider.api_error status code as a prefix, producing:
+//
+//     kimi provider error: provider.api_error: 400 messages[43].content: content must not be empty
+//
+//     Matching on "provider.api_error: 400" + "must not be empty" is
+//     specific to the poisoned-history case: a 400 with a different message
+//     (e.g. invalid model, unknown field) is NOT classified here.
+//
+//  3. Kimi backward-compat — before messageLocked preserved the status
+//     prefix, single-line errors that included role information produced:
 //
 //     kimi provider error: the message at position N with role 'assistant' must not be empty
 //
-//     This "assistant message must not be empty" pattern indicates the same
-//     permanently poisoned history: resuming replays the same bad message in
-//     the same position. Matching on both "role 'assistant'" and "must not be
-//     empty" keeps it specific to this API contract.
+//     Kept so rows written by older daemon versions are still classified
+//     correctly when the server re-processes them.
 func classifyPoisonedError(errMsg string) (string, bool) {
 	if errMsg == "" {
 		return "", false

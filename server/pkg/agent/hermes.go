@@ -2240,6 +2240,13 @@ var acpErrorDetailRe = regexp.MustCompile(`(?:Error:|detail:|Details:|provider\.
 // eventually succeeds must stay status=completed.
 var acpTerminalErrorRe = regexp.MustCompile(`(?:❌|\[ERROR\]|after \d+ retr|Non-retryable|BadRequestError|AuthenticationError|provider\.api_error: (?:400|401|403))`)
 
+// providerApiErrorStatusRe extracts the numeric status code from a kimi
+// "provider.api_error: NNN" error line so messageLocked can forward it
+// into the formatted detail string, letting downstream classifiers
+// (classifyPoisonedError in daemon/poisoned.go) detect the 400 fingerprint
+// even when the human-readable detail text lives on a separate stderr line.
+var providerApiErrorStatusRe = regexp.MustCompile(`provider\.api_error: (\d+)`)
+
 // acpAgentOutputTerminalRe matches the synthetic agent-text turn that
 // hermes-style ACP adapters inject when they exhaust retries against
 // the upstream LLM ("API call failed after 3 retries: HTTP 429..."),
@@ -2437,12 +2444,22 @@ func (s *acpProviderErrorSniffer) terminalMessage() string {
 	return s.messageLocked()
 }
 
-// isPoisonedHistory reports whether the terminal error is the
-// kimi "assistant message must not be empty" pattern — a sign that
-// the session history is permanently corrupted and resuming it will
-// keep failing with the same 400. When true, the caller should set
-// ResumeRejected=true on the Result so the daemon starts a fresh
-// session next time rather than re-submitting the broken history.
+// isPoisonedHistory reports whether the terminal error indicates a
+// permanently poisoned Kimi session history — the provider rejected the
+// conversation with a 400 because a message content field is empty. Resuming
+// the same session will replay the identical body and reproduce the same 400,
+// so the daemon must drop the session pointer and start fresh.
+//
+// Detection requires two signals that may arrive on separate stderr lines:
+//
+//   - "provider.api_error: 400" — the HTTP 400 from Moonshot AI, signalling
+//     a bad request that retrying will not fix.
+//   - "must not be empty" — the error detail indicating which part of the
+//     conversation history is malformed.
+//
+// Checking across all captured lines (not on a single line) handles Kimi's
+// two-line format where the status appears on the error header line and the
+// detail text on the following "detail:" line.
 func (s *acpProviderErrorSniffer) isPoisonedHistory() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -2450,10 +2467,16 @@ func (s *acpProviderErrorSniffer) isPoisonedHistory() bool {
 	if !s.terminal {
 		return false
 	}
+	var hasBadRequest, hasEmptyContent bool
 	for _, line := range s.lines {
-		if strings.Contains(line, "provider.api_error: 400") &&
-			strings.Contains(line, "role 'assistant'") &&
-			strings.Contains(line, "must not be empty") {
+		lowered := strings.ToLower(line)
+		if strings.Contains(lowered, "provider.api_error: 400") {
+			hasBadRequest = true
+		}
+		if strings.Contains(lowered, "must not be empty") {
+			hasEmptyContent = true
+		}
+		if hasBadRequest && hasEmptyContent {
 			return true
 		}
 	}
@@ -2464,12 +2487,41 @@ func (s *acpProviderErrorSniffer) isPoisonedHistory() bool {
 // and terminalMessage(). Caller must hold s.mu.
 func (s *acpProviderErrorSniffer) messageLocked() string {
 	prefix := s.provider + " provider error: "
-	for _, line := range s.lines {
+
+	// When the terminal failure came from a provider.api_error line, extract
+	// and forward the status code into the detail string. Without this,
+	// Kimi's two-line stderr format (status on the header line, human-readable
+	// text on the next "detail:" line) loses the "400" token after extraction,
+	// so classifyPoisonedError in daemon/poisoned.go cannot detect the
+	// permanently-poisoned-history fingerprint.
+	var apiErrTag string
+	apiErrLineIdx := -1
+	for i, line := range s.lines {
+		if acpTerminalErrorRe.MatchString(line) {
+			if m := providerApiErrorStatusRe.FindStringSubmatch(line); m != nil {
+				apiErrTag = "provider.api_error: " + m[1] + " "
+				apiErrLineIdx = i
+				break
+			}
+		}
+	}
+
+	for i, line := range s.lines {
 		if m := acpErrorDetailRe.FindStringSubmatch(line); m != nil {
 			detail := strings.TrimSpace(m[1])
-			if detail != "" {
-				return acpTruncateError(prefix + detail)
+			if detail == "" {
+				continue
 			}
+			// acpErrorDetailRe's `provider\.api_error: [0-9]+` branch can
+			// backtrack one digit into `(.+)` when the status code is the last
+			// token on the line (two-line stderr format). Skip that artefact: a
+			// real detail is never pure digits. In the single-line format the
+			// status and detail text are on the same line, so `(.+)` captures
+			// the full text (non-digits) and the check passes correctly.
+			if i == apiErrLineIdx && isOnlyASCIIDigits(detail) {
+				continue
+			}
+			return acpTruncateError(prefix + apiErrTag + detail)
 		}
 	}
 	for _, line := range s.lines {
@@ -2489,6 +2541,22 @@ func acpTruncateError(msg string) string {
 		return msg
 	}
 	return strings.ToValidUTF8(msg[:acpMaxErrorLineLen], "") + "…(truncated)"
+}
+
+// isOnlyASCIIDigits reports whether s is non-empty and consists entirely of
+// ASCII digit characters. Used to detect regex backtracking artefacts in
+// messageLocked where the "detail" captured is just the trailing digit(s) of
+// a status code.
+func isOnlyASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // promoteACPResultOnProviderError flips finalStatus to "failed" if

@@ -216,6 +216,33 @@ func TestClassifyPoisonedError(t *testing.T) {
 			errMsg: "validation error: field must not be empty",
 			wantOK: false,
 		},
+		{
+			// Kimi two-line format: acpProviderErrorSniffer.messageLocked now
+			// forwards the "provider.api_error: NNN" status prefix so that
+			// classifyPoisonedError can detect the 400 fingerprint even when
+			// the status and the detail arrived on separate stderr lines.
+			// The stored error looks like:
+			//   kimi provider error: provider.api_error: 400 messages[43].content: content must not be empty
+			name:       "kimi two-line format with status prefix forwarded",
+			errMsg:     "kimi provider error: provider.api_error: 400 messages[43].content: content must not be empty",
+			wantOK:     true,
+			wantReason: FailureReasonAPIInvalidRequest,
+		},
+		{
+			// provider.api_error: 400 alone (without a "must not be empty"
+			// detail) must NOT trigger — a 400 with a different error body
+			// (invalid model, unknown field, etc.) is not a poisoned history.
+			name:   "provider.api_error: 400 without must-not-be-empty is not poisoning",
+			errMsg: "kimi provider error: provider.api_error: 400 invalid model specified",
+			wantOK: false,
+		},
+		{
+			// A wrong status code (429) combined with "must not be empty"
+			// must NOT match — rate-limit responses are transient, not poisoning.
+			name:   "provider.api_error: 429 with must-not-be-empty is not poisoning",
+			errMsg: "kimi provider error: provider.api_error: 429 messages[5].content: content must not be empty",
+			wantOK: false,
+		},
 	}
 
 	for _, tc := range cases {

@@ -2325,19 +2325,30 @@ func TestACPProviderErrorSnifferKimiRateLimitNotTerminal(t *testing.T) {
 	}
 }
 
-// TestACPProviderErrorSnifferPoisonedHistory verifies that the specific
-// kimi "assistant message must not be empty" (400) pattern is detected
-// as a poisoned session so the backend can set ResumeRejected=true and
-// the daemon will drop the broken history and start a fresh session.
+// TestACPProviderErrorSnifferPoisonedHistory verifies that the
+// "provider.api_error: 400 … must not be empty" pattern is detected as a
+// poisoned session so the backend can set ResumeRejected=true and the daemon
+// drops the broken session pointer instead of replaying the same bad history.
 func TestACPProviderErrorSnifferPoisonedHistory(t *testing.T) {
 	t.Parallel()
 
-	// Exact pattern from the field: 400 + role 'assistant' + must not be empty.
+	// Single-line format: 400 + role 'assistant' + must not be empty on the
+	// same line. This is the format emitted by some kimi-cli versions.
 	s := newACPProviderErrorSniffer("kimi")
 	s.Write([]byte("error: failed to run prompt: provider.api_error: 400 the message at position 43 with role 'assistant' must not be empty\n"))
-
 	if !s.isPoisonedHistory() {
-		t.Fatal("expected isPoisonedHistory()=true for 400 assistant-empty error")
+		t.Fatal("single-line: expected isPoisonedHistory()=true for 400 assistant-empty error")
+	}
+
+	// Two-line format: kimi emits the status on the error header and the
+	// human-readable detail on a separate "detail:" line. isPoisonedHistory
+	// must detect this across lines, not only when both markers are on the
+	// same line.
+	s4 := newACPProviderErrorSniffer("kimi")
+	s4.Write([]byte("error: failed to run prompt: provider.api_error: 400\n"))
+	s4.Write([]byte("detail: messages[43].content: content must not be empty\n"))
+	if !s4.isPoisonedHistory() {
+		t.Fatal("two-line: expected isPoisonedHistory()=true when 400 and must-not-be-empty are on separate lines")
 	}
 
 	// A plain 400 with a different error message is terminal but not a
@@ -2345,15 +2356,47 @@ func TestACPProviderErrorSnifferPoisonedHistory(t *testing.T) {
 	s2 := newACPProviderErrorSniffer("kimi")
 	s2.Write([]byte("error: failed to run prompt: provider.api_error: 400 invalid model specified\n"))
 	if s2.isPoisonedHistory() {
-		t.Error("plain 400 without role/must-not-be-empty should not be classified as poisoned history")
+		t.Error("plain 400 without must-not-be-empty should not be classified as poisoned history")
 	}
 
-	// A 400 that mentions "role" but not specifically "role 'assistant'" must
-	// not match — the check was tightened to avoid false positives.
-	s3 := newACPProviderErrorSniffer("kimi")
-	s3.Write([]byte("error: failed to run prompt: provider.api_error: 400 the message at position 7 with role 'user' must not be empty\n"))
-	if s3.isPoisonedHistory() {
-		t.Error("400 with role 'user' (not 'assistant') should not be classified as poisoned history")
+	// "must not be empty" on a detail line paired with a 429 header must
+	// not match — 429 is transient and not provider.api_error: 400.
+	s5 := newACPProviderErrorSniffer("kimi")
+	s5.Write([]byte("⚠️ API call failed after 3 retries: RateLimitError [HTTP 429]\n"))
+	s5.Write([]byte("detail: field must not be empty\n"))
+	if s5.isPoisonedHistory() {
+		t.Error("429 RateLimitError with must-not-be-empty detail should not be classified as poisoned history")
+	}
+}
+
+// TestACPProviderErrorSnifferMessageLockedPreservesAPIErrorStatus verifies
+// that messageLocked forwards the "provider.api_error: NNN" prefix into the
+// formatted output even when the human-readable detail arrives on a separate
+// stderr line. This is the contract classifyPoisonedError relies on.
+func TestACPProviderErrorSnifferMessageLockedPreservesAPIErrorStatus(t *testing.T) {
+	t.Parallel()
+
+	// Two-line format: status on header, detail on next line.
+	s := newACPProviderErrorSniffer("kimi")
+	s.Write([]byte("error: failed to run prompt: provider.api_error: 400\n"))
+	s.Write([]byte("detail: messages[43].content: content must not be empty\n"))
+	msg := s.terminalMessage()
+	if !strings.Contains(msg, "provider.api_error: 400") {
+		t.Errorf("two-line: terminalMessage() should include provider.api_error: 400, got %q", msg)
+	}
+	if !strings.Contains(msg, "must not be empty") {
+		t.Errorf("two-line: terminalMessage() should include the detail text, got %q", msg)
+	}
+
+	// Single-line format: status and detail on the same line.
+	s2 := newACPProviderErrorSniffer("kimi")
+	s2.Write([]byte("error: failed to run prompt: provider.api_error: 400 the message at position 43 with role 'assistant' must not be empty\n"))
+	msg2 := s2.terminalMessage()
+	if !strings.Contains(msg2, "provider.api_error: 400") {
+		t.Errorf("single-line: terminalMessage() should include provider.api_error: 400, got %q", msg2)
+	}
+	if !strings.Contains(msg2, "must not be empty") {
+		t.Errorf("single-line: terminalMessage() should include the detail text, got %q", msg2)
 	}
 }
 
