@@ -354,6 +354,103 @@ func TestGetLastTaskSessionExcludesAPIInvalidRequest(t *testing.T) {
 	}
 }
 
+// TestGetLastTaskSessionExcludesPoisonedCompletedViaSubsequentTask covers the
+// MUL-5785 fresh-retry scenario: Task A completed successfully with session "S",
+// then Task B resumed "S", detected a poisoned history, did a fresh retry that
+// also failed, and was stored with session_id = "S" and failure_reason =
+// api_invalid_request. The NOT EXISTS subquery must exclude "S" entirely so the
+// next issue task does not resume the poisoned session, even though Task A's
+// own row looks clean (status='completed').
+func TestGetLastTaskSessionExcludesPoisonedCompletedViaSubsequentTask(t *testing.T) {
+	if testPool == nil {
+		t.Skip("no database connection")
+	}
+
+	issueID, agentID, runtimeID := setupRerunTestFixture(t)
+	t.Cleanup(func() { cleanupRerunFixture(t, issueID) })
+
+	ctx := context.Background()
+
+	// Task A: completed successfully with session "S" — what the resume lookup
+	// would naively return.
+	if _, err := testPool.Exec(ctx, `
+		INSERT INTO agent_task_queue (agent_id, runtime_id, issue_id, status, priority, started_at, completed_at, session_id, work_dir)
+		VALUES ($1, $2, $3, 'completed', 0, now() - interval '2 minutes', now() - interval '2 minutes', 'KIMI-POISONED', '/tmp/kimi')
+	`, agentID, runtimeID, issueID); err != nil {
+		t.Fatalf("insert Task A: %v", err)
+	}
+
+	// Task B: resumed "S", got poisoned-history error, fresh retry also failed.
+	// Daemon stores session_id = PriorSessionID ("S") + failure_reason = api_invalid_request.
+	if _, err := testPool.Exec(ctx, `
+		INSERT INTO agent_task_queue (agent_id, runtime_id, issue_id, status, priority, started_at, completed_at, session_id, work_dir, failure_reason, error)
+		VALUES ($1, $2, $3, 'failed', 0, now() - interval '1 minute', now() - interval '1 minute', 'KIMI-POISONED', '/tmp/kimi', 'api_invalid_request',
+		        'kimi provider error: the message at position 1 with role ''assistant'' must not be empty')
+	`, agentID, runtimeID, issueID); err != nil {
+		t.Fatalf("insert Task B: %v", err)
+	}
+
+	queries := db.New(testPool)
+	prior, err := queries.GetLastTaskSession(ctx, db.GetLastTaskSessionParams{
+		AgentID: pgtype.UUID{Bytes: parseUUIDBytes(agentID), Valid: true},
+		IssueID: pgtype.UUID{Bytes: parseUUIDBytes(issueID), Valid: true},
+	})
+	if err == nil && prior.SessionID.Valid {
+		t.Fatalf("expected poisoned session to be excluded via NOT EXISTS, but got %q", prior.SessionID.String)
+	}
+}
+
+// TestGetLastChatTaskSessionExcludesPoisonedViaSubsequentTask mirrors
+// TestGetLastTaskSessionExcludesPoisonedCompletedViaSubsequentTask for the
+// chat path. GetLastChatTaskSession must also exclude a session that a
+// subsequent task in the same chat_session has marked as api_invalid_request.
+func TestGetLastChatTaskSessionExcludesPoisonedViaSubsequentTask(t *testing.T) {
+	if testPool == nil {
+		t.Skip("no database connection")
+	}
+
+	_, agentID, runtimeID := setupRerunTestFixture(t)
+
+	ctx := context.Background()
+
+	var chatSessionID string
+	if err := testPool.QueryRow(ctx, `
+		INSERT INTO chat_session (workspace_id, agent_id, creator_id, title, runtime_id)
+		VALUES ($1, $2, $3, 'kimi-poison-test', $4)
+		RETURNING id
+	`, testWorkspaceID, agentID, testUserID, runtimeID).Scan(&chatSessionID); err != nil {
+		t.Fatalf("insert chat_session: %v", err)
+	}
+	t.Cleanup(func() {
+		testPool.Exec(ctx, `DELETE FROM agent_task_queue WHERE chat_session_id = $1`, chatSessionID)
+		testPool.Exec(ctx, `DELETE FROM chat_session WHERE id = $1`, chatSessionID)
+	})
+
+	// Task A: completed successfully with session "S" in this chat session.
+	if _, err := testPool.Exec(ctx, `
+		INSERT INTO agent_task_queue (agent_id, runtime_id, chat_session_id, status, priority, started_at, completed_at, session_id, work_dir)
+		VALUES ($1, $2, $3, 'completed', 0, now() - interval '2 minutes', now() - interval '2 minutes', 'KIMI-CHAT-POISONED', '/tmp/kimi-chat')
+	`, agentID, runtimeID, chatSessionID); err != nil {
+		t.Fatalf("insert Task A: %v", err)
+	}
+
+	// Task B: stored with session_id = "S" + api_invalid_request after a
+	// failed fresh retry following a poisoned-history rejection.
+	if _, err := testPool.Exec(ctx, `
+		INSERT INTO agent_task_queue (agent_id, runtime_id, chat_session_id, status, priority, started_at, completed_at, session_id, work_dir, failure_reason, error)
+		VALUES ($1, $2, $3, 'failed', 0, now() - interval '1 minute', now() - interval '1 minute', 'KIMI-CHAT-POISONED', '/tmp/kimi-chat', 'api_invalid_request',
+		        'kimi provider error: the message at position 1 with role ''assistant'' must not be empty')
+	`, agentID, runtimeID, chatSessionID); err != nil {
+		t.Fatalf("insert Task B: %v", err)
+	}
+
+	queries := db.New(testPool)
+	prior, err := queries.GetLastChatTaskSession(ctx, pgtype.UUID{Bytes: parseUUIDBytes(chatSessionID), Valid: true})
+	if err == nil && prior.SessionID.Valid {
+		t.Fatalf("expected poisoned chat session to be excluded via NOT EXISTS, but got %q", prior.SessionID.String)
+	}
+}
+
 // TestGetLastTaskSessionExcludesCodexSemanticInactivity covers Codex
 // semantic inactivity timeouts: the failed task did establish a session, but
 // resuming it can replay the same stuck Codex state. The resume lookup must

@@ -387,18 +387,29 @@ RETURNING *;
 -- excluded because replaying those sessions deterministically reproduces the
 -- same terminal state. Keep this list in sync with resumeUnsafeFailureReason
 -- and GetLastTaskSession.
-SELECT session_id, work_dir, runtime_id FROM agent_task_queue
-WHERE chat_session_id = $1
+--
+-- The NOT EXISTS subquery mirrors the same MUL-5785 fix as GetLastTaskSession:
+-- when a Kimi fresh retry fails without establishing a new session the daemon
+-- sets session_id = PriorSessionID so this subquery can exclude the poisoned
+-- session even if the prior task in that chat session appeared "completed".
+SELECT t.session_id, t.work_dir, t.runtime_id FROM agent_task_queue t
+WHERE t.chat_session_id = $1
   AND (
-    status = 'completed'
+    t.status = 'completed'
     OR (
-      status = 'failed'
-      AND COALESCE(failure_reason, '') NOT IN ('iteration_limit', 'agent_fallback_message', 'api_invalid_request', 'codex_semantic_inactivity', 'agent_error.context_overflow')
-      AND NOT (COALESCE(error, '') ILIKE '%400%' AND COALESCE(error, '') ILIKE '%invalid_request_error%')
+      t.status = 'failed'
+      AND COALESCE(t.failure_reason, '') NOT IN ('iteration_limit', 'agent_fallback_message', 'api_invalid_request', 'codex_semantic_inactivity', 'agent_error.context_overflow')
+      AND NOT (COALESCE(t.error, '') ILIKE '%400%' AND COALESCE(t.error, '') ILIKE '%invalid_request_error%')
     )
   )
-  AND session_id IS NOT NULL
-ORDER BY completed_at DESC
+  AND t.session_id IS NOT NULL
+  AND NOT EXISTS (
+    SELECT 1 FROM agent_task_queue poison
+    WHERE poison.chat_session_id = $1
+      AND poison.session_id = t.session_id
+      AND poison.failure_reason = 'api_invalid_request'
+  )
+ORDER BY t.completed_at DESC
 LIMIT 1;
 
 -- name: GetPendingChatTask :one
